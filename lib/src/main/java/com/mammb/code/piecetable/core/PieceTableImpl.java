@@ -305,7 +305,10 @@ public class PieceTableImpl implements PieceTable {
         var bb = ByteBuffer.allocateDirect(1024 * 512);
         long len = 0;
         for (Piece piece : pieces) {
-            if ((len + piece.length()) < offset) continue;
+            if ((len + piece.length()) < offset)  {
+                len += piece.length();
+                continue;
+            }
             long start = 0;
             if (len < offset && offset <= len + piece.length()) {
                 start = offset - len;
@@ -327,7 +330,10 @@ public class PieceTableImpl implements PieceTable {
         long limit = length;
         long len = 0;
         for (Piece piece : pieces) {
-            if ((len + piece.length()) < offset) continue;
+            if ((len + piece.length()) < offset)  {
+                len += piece.length();
+                continue;
+            }
             long start = 0;
             if (len < offset && offset <= len + piece.length()) {
                 start = offset - len;

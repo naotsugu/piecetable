@@ -448,6 +448,7 @@ class RowIndexTest {
         assertEquals(19L, index.rowCeilOffset(19L));
     }
 
+
     @Test
     void pos1() {
         var index = RowIndex.of(3, 0, null);

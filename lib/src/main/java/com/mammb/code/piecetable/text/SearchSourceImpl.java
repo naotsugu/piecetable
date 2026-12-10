@@ -46,7 +46,7 @@ public class SearchSourceImpl implements SearchSource {
     /** The byte order mark length. */
     private final int bom;
 
-    SearchSourceImpl(PieceTable pt, RowIndex index, Charset charset, int bom) {
+    public SearchSourceImpl(PieceTable pt, RowIndex index, Charset charset, int bom) {
         // charset.decode() includes a BOM in its output
         if (Objects.equals(charset, StandardCharsets.UTF_16)) {
             throw new UnsupportedCharsetException("Unsupported charset. use UTF_16LE or UTF_16BE");
