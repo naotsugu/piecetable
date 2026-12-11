@@ -52,7 +52,7 @@ Add dependencies.
 
 ```kotlin
 dependencies {
-    implementation("com.mammb:piecetable:0.6.6")
+    implementation("com.mammb:piecetable:0.6.7")
 }
 ```
 
