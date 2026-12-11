@@ -160,12 +160,6 @@ public class RowIndex {
         }
     }
 
-    public void fillStCache() {
-        if (cacheLength <= (length / cacheInterval)) {
-            buildStCache();
-        }
-    }
-
     /**
      * Gets the total byte length of the specified row from the head.
      * <pre>

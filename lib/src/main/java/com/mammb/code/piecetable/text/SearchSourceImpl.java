@@ -46,6 +46,13 @@ public class SearchSourceImpl implements SearchSource {
     /** The byte order mark length. */
     private final int bom;
 
+    /**
+     * Constructor.
+     * @param pt the pieceTable
+     * @param index the rowIndex
+     * @param charset the charset
+     * @param bom the byte order mark length
+     */
     public SearchSourceImpl(PieceTable pt, RowIndex index, Charset charset, int bom) {
         // charset.decode() includes a BOM in its output
         if (Objects.equals(charset, StandardCharsets.UTF_16)) {
