@@ -217,7 +217,7 @@ public class RowIndex {
         if (length + rows.length > rowLengths.length) {
             rowLengths = grow(length + rows.length);
         }
-        cacheLength = row / cacheInterval;
+        cacheLength = Math.clamp(row / cacheInterval, 1, cacheLength);
 
         if (rows.length == 1) {
 
@@ -255,7 +255,7 @@ public class RowIndex {
             return;
         }
 
-        cacheLength = row / cacheInterval;
+        cacheLength = Math.clamp(row / cacheInterval, 1, cacheLength);
 
         if ((rowLengths[row] - col) > len) {
 
@@ -345,9 +345,13 @@ public class RowIndex {
             int point = Math.max(~result - 1, 0);
             long st = stCache[point];
             for (int i = point * cacheInterval; i < length; i++) {
-                int len = rowLengths[i];
-                if (st + len > offset) return st;
-                st += len;
+                cacheStIfNeeded(i, st);
+                long nextSt = st + rowLengths[i];
+                if (i + 1 < length) {
+                    cacheStIfNeeded(i + 1, nextSt);
+                }
+                if (nextSt > offset) return st;
+                st = nextSt;
             }
             return st;
         }
@@ -367,11 +371,33 @@ public class RowIndex {
             int point = Math.max(~result - 1, 0);
             long st = stCache[point];
             for (int i = point * cacheInterval; i < length; i++) {
-                int len = rowLengths[i];
-                st += len;
+                cacheStIfNeeded(i, st);
+                st += rowLengths[i];
+                if (i + 1 < length) {
+                    cacheStIfNeeded(i + 1, st);
+                }
                 if (st >= offset) return st;
             }
             return st;
+        }
+    }
+
+    /**
+     * Caches the subtotal offset at the specified row if it aligns with the cache interval
+     * and has not been cached yet.
+     * @param row the row index
+     * @param st the cumulative byte offset at the start of the row
+     */
+    private void cacheStIfNeeded(int row, long st) {
+        if (row % cacheInterval == 0) {
+            int chIndex = row / cacheInterval;
+            if (chIndex >= cacheLength) {
+                if (chIndex >= stCache.length) {
+                    stCache = growCache(chIndex + 1);
+                }
+                stCache[chIndex] = st;
+                cacheLength = chIndex + 1;
+            }
         }
     }
 

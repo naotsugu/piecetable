@@ -448,6 +448,70 @@ class RowIndexTest {
         assertEquals(19L, index.rowCeilOffset(19L));
     }
 
+    @Test
+    void rowFloorOffsetUpdatesCache() {
+        var index = RowIndex.of(3, 0, null);
+        // rows: 0:a$(2), 1:bb$(3), 2:ccc$(4), 3:dddd$(5), 4:eeeee$(6), 5:ff$(3), 6:ggg$(4), 7:h(1)
+        // row start offsets: 0:0, 1:2, 2:5, 3:9, 4:14, 5:20, 6:23, 7:27 (eof:28)
+        index.add("a\nbb\nccc\ndddd\neeeee\nff\nggg\nh".getBytes(StandardCharsets.UTF_8));
+        assertArrayEquals(new long[] { 0L }, index.stCache());
+
+        assertEquals(5L, index.rowFloorOffset(7L));
+        assertArrayEquals(new long[] { 0L, 9L }, index.stCache());
+
+        assertEquals(23L, index.rowFloorOffset(25L));
+        assertArrayEquals(new long[] { 0L, 9L, 23L }, index.stCache());
+
+        assertEquals(23L, index.rowFloorOffset(23L));
+        assertEquals(27L, index.rowFloorOffset(27L));
+        assertEquals(28L, index.rowFloorOffset(28L));
+        assertArrayEquals(new long[] { 0L, 9L, 23L }, index.stCache());
+
+        // Edit row 4 -> invalidates cache from index 1 (row 3) onward
+        index.insert(4, 0, "XX".getBytes(StandardCharsets.UTF_8));
+        assertArrayEquals(new long[] { 0L }, index.stCache());
+
+        // Rebuilds cache on next lookup (row 6 now starts at 25)
+        assertEquals(25L, index.rowFloorOffset(26L));
+        assertArrayEquals(new long[] { 0L, 9L, 25L }, index.stCache());
+
+        // Delete on row 6 -> keeps index 0..1 valid, invalidates index 2 onward
+        index.delete(6, 0, 1);
+        assertArrayEquals(new long[] { 0L, 9L }, index.stCache());
+        assertEquals(25L, index.rowFloorOffset(26L));
+        assertArrayEquals(new long[] { 0L, 9L, 25L }, index.stCache());
+    }
+
+    @Test
+    void rowCeilOffsetUpdatesCache() {
+        var index = RowIndex.of(3, 0, null);
+        // rows: 0:a$(2), 1:bb$(3), 2:ccc$(4), 3:dddd$(5), 4:eeeee$(6), 5:ff$(3), 6:ggg(3)
+        // row start offsets: 0:0, 1:2, 2:5, 3:9, 4:14, 5:20, 6:23 (eof:26)
+        index.add("a\nbb\nccc\ndddd\neeeee\nff\nggg".getBytes(StandardCharsets.UTF_8));
+        assertArrayEquals(new long[] { 0L }, index.stCache());
+
+        // Exact boundary of row 3 (offset 9) should cache stCache[1] = 9
+        assertEquals(9L, index.rowCeilOffset(9L));
+        assertArrayEquals(new long[] { 0L, 9L }, index.stCache());
+
+        // Subsequent lookup past row 6 caches stCache[2] = 23
+        assertEquals(26L, index.rowCeilOffset(24L));
+        assertArrayEquals(new long[] { 0L, 9L, 23L }, index.stCache());
+
+        // Edit at row 6 when cacheLength was shrunk does not over-advance cacheLength
+        index.delete(0, 0, 1);
+        assertArrayEquals(new long[] { 0L }, index.stCache());
+        index.insert(6, 0, "Y".getBytes(StandardCharsets.UTF_8));
+        assertArrayEquals(new long[] { 0L }, index.stCache());
+
+        // New row start offsets after delete on row 0 (-1) and insert on row 6 (+1):
+        // 0:1, 1:3, 2:4, 3:5, 4:6, 5:3, 6:4 -> 0:0, 1:1, 2:4, 3:8, 4:13, 5:19, 6:22 (eof:26)
+        assertEquals(22L, index.rowCeilOffset(20L));
+        assertArrayEquals(new long[] { 0L, 8L, 22L }, index.stCache());
+        assertEquals(22L, index.rowCeilOffset(22L));
+        assertEquals(26L, index.rowCeilOffset(26L));
+    }
+
 
     @Test
     void pos1() {
