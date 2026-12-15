@@ -785,4 +785,59 @@ class RowIndexTest {
         assertArrayEquals(new int[] { 60000, 100 }, index.rowLengths());
     }
 
+    @Test
+    void utf16EndiannessDoesNotFalseMatchOppositeByteOrder() {
+        // U+0A00 (00 0A in LE, 0A 00 in BE) and U+0D00 (00 0D in LE, 0D 00 in BE)
+        String sample = "\u0A00\u0D00\r\n";
+
+        var leIndex = RowIndex.of(StandardCharsets.UTF_16LE);
+        var leRet = leIndex.rows(sample.getBytes(StandardCharsets.UTF_16LE));
+        assertArrayEquals(new int[] { 8, 0 }, leRet[0]);
+        assertArrayEquals(new int[] { 1, 1 }, leRet[1]);
+
+        var beIndex = RowIndex.of(StandardCharsets.UTF_16BE);
+        var beRet = beIndex.rows(sample.getBytes(StandardCharsets.UTF_16BE));
+        assertArrayEquals(new int[] { 8, 0 }, beRet[0]);
+        assertArrayEquals(new int[] { 1, 1 }, beRet[1]);
+
+        // Charset.UTF_16 is treated as BE+BOM
+        var utf16Index = RowIndex.of(StandardCharsets.UTF_16);
+        var utf16Ret = utf16Index.rows(sample.getBytes(StandardCharsets.UTF_16));
+        assertArrayEquals(new int[] { 10, 0 }, utf16Ret[0]);
+        assertArrayEquals(new int[] { 1, 1 }, utf16Ret[1]);
+        var utf16RawBeRet = utf16Index.rows(sample.getBytes(StandardCharsets.UTF_16BE));
+        assertArrayEquals(new int[] { 8, 0 }, utf16RawBeRet[0]);
+        assertArrayEquals(new int[] { 1, 1 }, utf16RawBeRet[1]);
+    }
+
+    @Test
+    void utf32EndiannessDoesNotFalseMatchOppositeByteOrder() {
+        byte[] oppositeForBe = new byte[] {
+            0x0A, 0x00, 0x00, 0x00,
+            0x0D, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, '\r',
+            0x00, 0x00, 0x00, '\n'
+        };
+        var beIndex = RowIndex.of(StandardCharsets.UTF_32BE);
+        var beRet = beIndex.rows(oppositeForBe);
+        assertArrayEquals(new int[] { 16, 0 }, beRet[0]);
+        assertArrayEquals(new int[] { 1, 1 }, beRet[1]);
+
+        var utf32Index = RowIndex.of(StandardCharsets.UTF_32);
+        var utf32Ret = utf32Index.rows(oppositeForBe);
+        assertArrayEquals(new int[] { 16, 0 }, utf32Ret[0]);
+        assertArrayEquals(new int[] { 1, 1 }, utf32Ret[1]);
+
+        byte[] oppositeForLe = new byte[] {
+            0x00, 0x00, 0x00, 0x0A,
+            0x00, 0x00, 0x00, 0x0D,
+            '\r', 0x00, 0x00, 0x00,
+            '\n', 0x00, 0x00, 0x00
+        };
+        var leIndex = RowIndex.of(StandardCharsets.UTF_32LE);
+        var leRet = leIndex.rows(oppositeForLe);
+        assertArrayEquals(new int[] { 16, 0 }, leRet[0]);
+        assertArrayEquals(new int[] { 1, 1 }, leRet[1]);
+    }
+
 }

@@ -63,12 +63,14 @@ public class RowIndex {
 
     /** The byte width per character unit (1 for UTF-8, 2 for UTF-16, 4 for UTF-32). */
     private final int byteUnits;
+    /** Whether multi-byte encodings use big-endian byte order ({@code UTF_16} and {@code UTF_32} default to BE). */
+    private final boolean bigEndian;
 
     /**
      * Create a new {@code RowIndex}.
      * @param cacheInterval the subtotal cache interval
      * @param prefRows the preferred initial row capacity
-     * @param charset the charset used to determine character byte width
+     * @param charset the charset used to determine character byte width and endianness
      */
     private RowIndex(int cacheInterval, int prefRows, Charset charset) {
         this.sRowLengths = new short[Math.max(1, prefRows)];
@@ -83,6 +85,7 @@ public class RowIndex {
             : (UTF_16.equals(charset) || UTF_16BE.equals(charset) || UTF_16LE.equals(charset)) ? 2
             : (UTF_32.equals(charset) || UTF_32BE.equals(charset) || UTF_32LE.equals(charset)) ? 4
             : 1;
+        this.bigEndian = !(UTF_16LE.equals(charset) || UTF_32LE.equals(charset));
     }
 
     /**
@@ -642,8 +645,8 @@ public class RowIndex {
     }
 
     /**
-     * Scans the given byte array according to {@link #byteUnits}, appending each line's
-     * byte length into {@code intArray} and counting CR and LF characters.
+     * Scans the given byte array according to {@link #byteUnits} and {@link #bigEndian},
+     * appending each line's byte length into {@code intArray} and counting CR and LF characters.
      * @param bytes the byte array to scan
      * @param intArray the accumulator receiving line byte lengths
      * @return a two-element array {@code {crCount, lfCount}}
@@ -667,43 +670,77 @@ public class RowIndex {
             intArray.add(n);
 
         } else if (byteUnits == 2) {
-            // UTF-16 like
-            for (int i = 0; i < bytes.length; i += 2) {
-                byte aByte1 = bytes[i];
-                byte aByte2 = bytes[i + 1];
-                n += 2;
-                // UTF16 LE  \r\n: 0D 00 0A 00    \n: 0A 00
-                // UTF16 BE  \r\n: 00 0D 00 0A    \n: 00 0A
-                if ((aByte1 == '\r' && aByte2 == 0) ||
-                    (aByte1 == 0 && aByte2 == '\r')) {
-                    crCount++;
-                } else if ((aByte1 == '\n' && aByte2 == 0) ||
-                    (aByte1 == 0 && aByte2 == '\n')) {
-                    lfCount++;
-                    intArray.add(n);
-                    n = 0;
+            if (bigEndian) {
+                // UTF-16BE / UTF-16 (BE+BOM)  \r\n: 00 0D 00 0A    \n: 00 0A
+                for (int i = 0; i < bytes.length; i += 2) {
+                    byte aByte1 = bytes[i];
+                    byte aByte2 = bytes[i + 1];
+                    n += 2;
+                    if (aByte1 == 0) {
+                        if (aByte2 == '\r') {
+                            crCount++;
+                        } else if (aByte2 == '\n') {
+                            lfCount++;
+                            intArray.add(n);
+                            n = 0;
+                        }
+                    }
+                }
+            } else {
+                // UTF-16LE  \r\n: 0D 00 0A 00    \n: 0A 00
+                for (int i = 0; i < bytes.length; i += 2) {
+                    byte aByte1 = bytes[i];
+                    byte aByte2 = bytes[i + 1];
+                    n += 2;
+                    if (aByte2 == 0) {
+                        if (aByte1 == '\r') {
+                            crCount++;
+                        } else if (aByte1 == '\n') {
+                            lfCount++;
+                            intArray.add(n);
+                            n = 0;
+                        }
+                    }
                 }
             }
             intArray.add(n);
 
         } else if (byteUnits == 4) {
-            // UTF-32 like
-            for (int i = 0; i < bytes.length; i += 4) {
-                byte aByte1 = bytes[i];
-                byte aByte2 = bytes[i + 1];
-                byte aByte3 = bytes[i + 2];
-                byte aByte4 = bytes[i + 3];
-                n += 4;
-                // UTF32 LE  \r\n: 0D 00 00 00 0A 00 00 00    \n: 0A 00 00 00
-                // UTF32 BE  \r\n: 00 00 00 0D 00 00 00 0A    \n: 00 00 00 0A
-                if ((aByte1 == '\r' && aByte2 == 0 && aByte3 == 0 && aByte4 == 0) ||
-                    (aByte1 == 0 && aByte2 == 0 && aByte3 == 0 && aByte4 == '\r')) {
-                    crCount++;
-                } else if ((aByte1 == '\n' && aByte2 == 0 && aByte3 == 0 && aByte4 == 0) ||
-                    (aByte1 == 0 && aByte2 == 0 && aByte3 == 0 && aByte4 == '\n')) {
-                    lfCount++;
-                    intArray.add(n);
-                    n = 0;
+            if (bigEndian) {
+                // UTF-32BE / UTF-32  \r\n: 00 00 00 0D 00 00 00 0A    \n: 00 00 00 0A
+                for (int i = 0; i < bytes.length; i += 4) {
+                    byte aByte1 = bytes[i];
+                    byte aByte2 = bytes[i + 1];
+                    byte aByte3 = bytes[i + 2];
+                    byte aByte4 = bytes[i + 3];
+                    n += 4;
+                    if (aByte1 == 0 && aByte2 == 0 && aByte3 == 0) {
+                        if (aByte4 == '\r') {
+                            crCount++;
+                        } else if (aByte4 == '\n') {
+                            lfCount++;
+                            intArray.add(n);
+                            n = 0;
+                        }
+                    }
+                }
+            } else {
+                // UTF-32LE  \r\n: 0D 00 00 00 0A 00 00 00    \n: 0A 00 00 00
+                for (int i = 0; i < bytes.length; i += 4) {
+                    byte aByte1 = bytes[i];
+                    byte aByte2 = bytes[i + 1];
+                    byte aByte3 = bytes[i + 2];
+                    byte aByte4 = bytes[i + 3];
+                    n += 4;
+                    if (aByte2 == 0 && aByte3 == 0 && aByte4 == 0) {
+                        if (aByte1 == '\r') {
+                            crCount++;
+                        } else if (aByte1 == '\n') {
+                            lfCount++;
+                            intArray.add(n);
+                            n = 0;
+                        }
+                    }
                 }
             }
             intArray.add(n);
@@ -770,9 +807,8 @@ public class RowIndex {
      */
     private static int calcNewCapacity(int oldCapacity, int minCapacity, int defaultCapacity) {
         if (oldCapacity > 0) {
-            return Math.clamp(
-                (long) oldCapacity + (oldCapacity >> 1),
-                minCapacity,
+            return Math.min(
+                Math.max(minCapacity, oldCapacity + (oldCapacity >> 1)),
                 Integer.MAX_VALUE - 8);
         }
         return Math.max(defaultCapacity, minCapacity);
@@ -786,9 +822,8 @@ public class RowIndex {
     private long[] growCache(int minCapacity) {
         int oldCapacity = stCache.length;
         if (oldCapacity > 0) {
-            int newCapacity = Math.clamp(
-                (long) oldCapacity + (oldCapacity >> 2),
-                minCapacity,
+            int newCapacity = Math.min(
+                Math.max(minCapacity, oldCapacity + (oldCapacity >> 2)),
                 Integer.MAX_VALUE - 8);
             return stCache = Arrays.copyOf(stCache, newCapacity);
         } else {
