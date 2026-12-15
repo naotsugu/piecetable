@@ -26,7 +26,11 @@ import static java.nio.charset.StandardCharsets.*;
  * with detailed support for operations like adding, inserting, deleting, and
  * calculating lengths within rows. It also supports caching to optimize access to row data.
  * <p>
- * Holds the byte length of each row as an index.
+ * Holds the byte length of each row as an index. To minimize memory usage in the common
+ * case where lines are shorter than {@code 65,536} bytes, row lengths are initially stored
+ * in an unsigned 16-bit {@code short[]} array ({@code 0} to {@code 65,535}). If any row
+ * length exceeds {@code 65,535}, the storage is automatically promoted to a 32-bit
+ * {@code int[]} array.
  * <pre>
  *     |0|1|2|3|4|5|
  *  0|  a b $         rowLengths[0] = 3     stCache[0] = 0
@@ -40,29 +44,35 @@ import static java.nio.charset.StandardCharsets.*;
  */
 public class RowIndex {
 
-    /** The row lengths. */
+    /** Maximum byte length representable as an unsigned 16-bit {@code short}. */
+    private static final int MAX_SHORT_LENGTH = 0xFFFF;
+
+    /** The unsigned 16-bit row lengths; {@code null} once promoted to {@link #rowLengths}. */
+    private short[] sRowLengths;
+    /** The 32-bit row lengths; {@code null} while compact {@link #sRowLengths} is sufficient. */
     private int[] rowLengths;
-    /** The length of a row lengths array. */
+    /** The number of active rows. */
     private int length;
 
-    /** The subtotal cache. */
+    /** The subtotal cache storing cumulative byte offsets at multiples of {@link #cacheInterval}. */
     private long[] stCache;
-    /** The subtotal cache length. */
+    /** The number of valid entries in {@link #stCache}. */
     private int cacheLength;
-    /** The subtotal cache interval. */
+    /** The row interval between consecutive entries in {@link #stCache}. */
     private final int cacheInterval;
 
-    /** The byte width to reads. */
+    /** The byte width per character unit (1 for UTF-8, 2 for UTF-16, 4 for UTF-32). */
     private final int byteUnits;
 
     /**
      * Create a new {@code RowIndex}.
      * @param cacheInterval the subtotal cache interval
-     * @param prefRows the pref row size
-     * @param charset the charset
+     * @param prefRows the preferred initial row capacity
+     * @param charset the charset used to determine character byte width
      */
     private RowIndex(int cacheInterval, int prefRows, Charset charset) {
-        this.rowLengths = new int[Math.max(1, prefRows)];
+        this.sRowLengths = new short[Math.max(1, prefRows)];
+        this.rowLengths = null;
         this.length = 1;
 
         this.stCache = new long[Math.max(1, prefRows / cacheInterval)];
@@ -76,7 +86,7 @@ public class RowIndex {
     }
 
     /**
-     * Create a new {@link RowIndex}.
+     * Create a new {@link RowIndex} with default settings (UTF-8, cache interval 100).
      * @return a new {@link RowIndex}
      */
     public static RowIndex of() {
@@ -95,7 +105,7 @@ public class RowIndex {
     /**
      * Create a new {@link RowIndex}.
      * @param cacheInterval the subtotal cache interval
-     * @param prefRows the pref row size
+     * @param prefRows the preferred initial row capacity
      * @param charset the charset to be used in creating the {@link RowIndex}
      * @return a new {@link RowIndex}
      */
@@ -104,12 +114,11 @@ public class RowIndex {
     }
 
     /**
-     * Adds the processed rows obtained from a byte array to the index and returns the second array
-     * from the processed result.
+     * Adds the processed rows obtained from a byte array to the index and returns the line-break
+     * character counts.
      * @param bytes the byte array to be processed into rows, where each line is separated
      *              based on the encoding (e.g., CR, LF, or CRLF)
-     * @return an array of integers representing the second subarray of the processed byte array,
-     *         typically containing counts related to line break characters
+     * @return an array of two integers containing the counts of CR and LF characters
      */
     int[] add(byte[] bytes) {
         int[][] rets = rows(bytes);
@@ -118,57 +127,95 @@ public class RowIndex {
     }
 
     /**
-     * Adds the specified length array to the index.
-     * @param rows the specified length array
+     * Appends the specified row byte-length array to this index.
+     * The first element is added to the current last row, and subsequent elements
+     * start new rows. Automatically promotes storage to {@code int[]} if any row
+     * exceeds {@link #MAX_SHORT_LENGTH}.
+     * @param rows the row byte-length array to append
      */
     void add(int[] rows) {
         if (rows.length == 0) {
             return;
         }
-
-        if (length + rows.length > rowLengths.length) {
-            rowLengths = grow(length + rows.length);
-        }
-
         if (length == 0) {
             length++;
         }
-        for (int i = 0; i < rows.length; i++) {
-            rowLengths[length - 1] += rows[i];
-            if (rows.length > 1 && i < rows.length - 1) {
-                // rows |0|
-                // rows |0|length++|1|
-                // rows |0|length++|1|length++|2|
-                // rows |0|length++|1|length++|2|length++|3|
-                length++;
+
+        if (rowLengths != null) {
+            if (length + rows.length > rowLengths.length) {
+                growInt(length + rows.length);
             }
+            rowLengths[length - 1] += rows[0];
+            for (int i = 1; i < rows.length; i++) {
+                rowLengths[length++] = rows[i];
+            }
+            return;
+        }
+
+        int first = (sRowLengths[length - 1] & 0xFFFF) + rows[0];
+        if (isOverflow(first)) {
+            promoteToInt(length + rows.length);
+            rowLengths[length - 1] = first;
+            for (int i = 1; i < rows.length; i++) {
+                rowLengths[length++] = rows[i];
+            }
+            return;
+        }
+
+        if (length + rows.length > sRowLengths.length) {
+            growShort(length + rows.length);
+        }
+        sRowLengths[length - 1] = (short) first;
+        for (int i = 1; i < rows.length; i++) {
+            int val = rows[i];
+            if (isOverflow(val)) {
+                promoteToInt(length + (rows.length - i));
+                for (int j = i; j < rows.length; j++) {
+                    rowLengths[length++] = rows[j];
+                }
+                return;
+            }
+            sRowLengths[length++] = (short) val;
         }
     }
 
     /**
-     * Build subtotal cache.
+     * Rebuilds the entire subtotal cache across all active rows.
      */
     public void buildStCache() {
         long st = 0;
         cacheLength = 0;
         stCache = new long[1 + (length / cacheInterval)];
-        for (int i = 0; i < length; i ++) {
-            if (i % cacheInterval == 0) {
+        if (rowLengths != null) {
+            final int[] lens = rowLengths;
+            for (int i = 0; i < length; ) {
                 stCache[cacheLength++] = st;
+                int end = Math.min(i + cacheInterval, length);
+                for (; i < end; i++) {
+                    st += lens[i];
+                }
             }
-            st += rowLengths[i];
+        } else {
+            final short[] lens = sRowLengths;
+            for (int i = 0; i < length; ) {
+                stCache[cacheLength++] = st;
+                int end = Math.min(i + cacheInterval, length);
+                for (; i < end; i++) {
+                    st += lens[i] & 0xFFFF;
+                }
+            }
         }
     }
 
     /**
-     * Gets the total byte length of the specified row from the head.
+     * Gets the total byte length preceding the specified row from the head of the text.
      * <pre>
      *   0  | * | * |
      *   2  | * | * |
      *   4  | * | * |
      * </pre>
-     * @param row the specified row
-     * @return the total byte length of the specified row from the head
+     * @param row the specified zero-based row index
+     * @return the cumulative byte offset at the start of the specified row
      */
     public long get(int row) {
 
@@ -181,25 +228,44 @@ public class RowIndex {
             startPos = stCache[cacheIndex];
         }
 
-        for (int i = startRow; i < length && i < row; i++) {
-            if (i % cacheInterval == 0 && cacheIndex >= cacheLength) {
-                if (cacheLength + 1 > stCache.length) {
-                    stCache = growCache(cacheLength + 1);
+        int limit = Math.min(length, row);
+        if (rowLengths != null) {
+            final int[] lens = rowLengths;
+            for (int i = startRow; i < limit; i++) {
+                if (i % cacheInterval == 0 && cacheIndex >= cacheLength) {
+                    if (cacheLength + 1 > stCache.length) {
+                        stCache = growCache(cacheLength + 1);
+                    }
+                    int chIndex = i / cacheInterval;
+                    stCache[chIndex] = startPos;
+                    cacheLength = chIndex + 1;
                 }
-                int chIndex = i / cacheInterval;
-                stCache[chIndex] = startPos;
-                cacheLength = chIndex + 1;
+                startPos += lens[i];
             }
-            startPos += rowLengths[i];
+        } else {
+            final short[] lens = sRowLengths;
+            for (int i = startRow; i < limit; i++) {
+                if (i % cacheInterval == 0 && cacheIndex >= cacheLength) {
+                    if (cacheLength + 1 > stCache.length) {
+                        stCache = growCache(cacheLength + 1);
+                    }
+                    int chIndex = i / cacheInterval;
+                    stCache[chIndex] = startPos;
+                    cacheLength = chIndex + 1;
+                }
+                startPos += lens[i] & 0xFFFF;
+            }
         }
         return startPos;
     }
 
     /**
-     * Insert the specified byte array to the index.
-     * @param row the specified row
-     * @param col the specified position in a row
-     * @param bytes the specified byte array to be inserted
+     * Inserts the specified byte array at the given row and column offset in the index.
+     * Automatically promotes storage to {@code int[]} if any resulting row length
+     * exceeds {@link #MAX_SHORT_LENGTH}.
+     * @param row the specified zero-based row index
+     * @param col the specified byte offset within the row
+     * @param bytes the byte array to be inserted
      */
     public void insert(int row, int col, byte[] bytes) {
 
@@ -208,40 +274,89 @@ public class RowIndex {
             return;
         }
 
-        if (length + rows.length > rowLengths.length) {
-            rowLengths = grow(length + rows.length);
-        }
         cacheLength = Math.clamp(row / cacheInterval, 1, cacheLength);
 
+        if (rowLengths != null) {
+            if (length + rows.length > rowLengths.length) {
+                growInt(length + rows.length);
+            }
+            if (rows.length == 1) {
+                // insert operation within a single row
+                rowLengths[row] += rows[0];
+            } else {
+                // insert operation across multiple rows
+                int head = col + rows[0];
+                int tail = (rowLengths[row] - col) + rows[rows.length - 1];
+
+                System.arraycopy(rowLengths, row + 1,
+                    rowLengths, row + rows.length,
+                    length - (row + 1));
+
+                rowLengths[row] = head;
+                System.arraycopy(rows, 1, rowLengths, row + 1, rows.length - 2);
+                rowLengths[row + rows.length - 1] = tail;
+            }
+            length += rows.length - 1;
+            return;
+        }
+
         if (rows.length == 1) {
-
             // insert operation within a single row
-            rowLengths[row] += rows[0];
+            int newLen = (sRowLengths[row] & 0xFFFF) + rows[0];
+            if (isOverflow(newLen)) {
+                promoteToInt(length);
+                rowLengths[row] = newLen;
+            } else {
+                sRowLengths[row] = (short) newLen;
+            }
+            return;
+        }
 
-        } else {
+        // insert operation across multiple rows
+        int head = col + rows[0];
+        int tail = ((sRowLengths[row] & 0xFFFF) - col) + rows[rows.length - 1];
+        boolean overflow = isOverflow(head) || isOverflow(tail);
+        if (!overflow) {
+            for (int i = 1; i < rows.length - 1; i++) {
+                if (isOverflow(rows[i])) {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
 
-            // insert operation across multiple rows
-            int head = col + rows[0];
-            int tail = (rowLengths[row] - col) + rows[rows.length - 1];
-
+        if (overflow) {
+            promoteToInt(length + rows.length);
             System.arraycopy(rowLengths, row + 1,
                 rowLengths, row + rows.length,
                 length - (row + 1));
-
             rowLengths[row] = head;
-            System.arraycopy(rows, 1, rowLengths, row + 1, rows.length - 1 - 1);
+            System.arraycopy(rows, 1, rowLengths, row + 1, rows.length - 2);
             rowLengths[row + rows.length - 1] = tail;
-
+        } else {
+            if (length + rows.length > sRowLengths.length) {
+                growShort(length + rows.length);
+            }
+            System.arraycopy(sRowLengths, row + 1,
+                sRowLengths, row + rows.length,
+                length - (row + 1));
+            sRowLengths[row] = (short) head;
+            for (int i = 1; i < rows.length - 1; i++) {
+                sRowLengths[row + i] = (short) rows[i];
+            }
+            sRowLengths[row + rows.length - 1] = (short) tail;
         }
 
         length += rows.length - 1;
     }
 
     /**
-     * Delete the specified byte length of the index.
-     * @param row the specified row
-     * @param col the specified position in a row
-     * @param len the specified byte length to be deleted
+     * Deletes the specified byte length starting at the given row and column offset.
+     * If merging rows across a line break produces a line exceeding {@link #MAX_SHORT_LENGTH},
+     * storage is automatically promoted to {@code int[]}.
+     * @param row the specified zero-based row index
+     * @param col the specified byte offset within the row
+     * @param len the byte length to be deleted
      */
     public void delete(int row, int col, int len) {
 
@@ -251,129 +366,205 @@ public class RowIndex {
 
         cacheLength = Math.clamp(row / cacheInterval, 1, cacheLength);
 
-        if ((rowLengths[row] - col) > len) {
+        if (rowLengths != null) {
+            if ((rowLengths[row] - col) > len) {
+                // delete operation within a single row
+                // |a|b|c|d|$|       ->        |a|d|$|
+                //   ^---  col:1, len:2
+                rowLengths[row] -= len;
+            } else {
+                // delete operation across multiple rows
+                // 0 |a|b|$|    delete(        ->   |a|f|$|
+                // 1 |c|d|$|      row = 0,          |g|h|$|
+                // 2 |e|f|$|      col = 1,
+                // 3 |g|h|$|      len = 6)
+                len -= rowLengths[row] - col;
+                rowLengths[row] = col;
+                int lines = 0;
+                do {
+                    if ((row + lines + 1) >= length) break;
+                    len -= rowLengths[row + ++lines];
+                } while (len >= 0);
 
+                rowLengths[row] += (-len); // merge the rest to the first row
+
+                if (lines > 0) {
+                    System.arraycopy(
+                        rowLengths, row + 1 + lines,
+                        rowLengths, row + 1,
+                        length - (row + 1 + lines));
+                    length -= lines;
+                }
+            }
+            return;
+        }
+
+        int rowLen = sRowLengths[row] & 0xFFFF;
+        if ((rowLen - col) > len) {
             // delete operation within a single row
-            // |a|b|c|d|$|       ->        |a|d|$|
-            //   ^---  col:1, len:2
-            rowLengths[row] -= len;
-
+            sRowLengths[row] = (short) (rowLen - len);
         } else {
-
             // delete operation across multiple rows
-            // 0 |a|b|$|    delete(        ->   |a|f|$|
-            // 1 |c|d|$|      row = 0,          |g|h|$|
-            // 2 |e|f|$|      col = 1,
-            // 3 |g|h|$|      len = 6)
-
-            len -= rowLengths[row] - col;
-            rowLengths[row] = col;
+            len -= rowLen - col;
             int lines = 0;
             do {
                 if ((row + lines + 1) >= length) break;
-                len -= rowLengths[row + ++lines];
+                len -= sRowLengths[row + ++lines] & 0xFFFF;
             } while (len >= 0);
 
-            rowLengths[row] += (-len); // merge the rest to the first row
-
-            if (lines > 0) {
-                System.arraycopy(
-                    rowLengths, row + 1 + lines,
-                    rowLengths, row + 1,
-                    length - (row + 1 + lines));
-                length -= lines;
+            int mergedLen = col + (-len); // merge the rest to the first row
+            if (isOverflow(mergedLen)) {
+                promoteToInt(length);
+                rowLengths[row] = mergedLen;
+                if (lines > 0) {
+                    System.arraycopy(
+                        rowLengths, row + 1 + lines,
+                        rowLengths, row + 1,
+                        length - (row + 1 + lines));
+                    length -= lines;
+                }
+            } else {
+                sRowLengths[row] = (short) mergedLen;
+                if (lines > 0) {
+                    System.arraycopy(
+                        sRowLengths, row + 1 + lines,
+                        sRowLengths, row + 1,
+                        length - (row + 1 + lines));
+                    length -= lines;
+                }
             }
         }
     }
 
     /**
-     * Trim to size.
+     * Trims the internal row-length and subtotal-cache arrays to their active sizes.
      */
     public void trimToSize() {
-        if (Math.max(1, length) < rowLengths.length) {
-            rowLengths = Arrays.copyOf(rowLengths, Math.max(1, length));
+        int minLen = Math.max(1, length);
+        if (rowLengths != null) {
+            if (minLen < rowLengths.length) {
+                rowLengths = Arrays.copyOf(rowLengths, minLen);
+            }
+        } else {
+            if (minLen < sRowLengths.length) {
+                sRowLengths = Arrays.copyOf(sRowLengths, minLen);
+            }
         }
-        if (Math.max(1, cacheLength) < stCache.length) {
-            stCache = Arrays.copyOf(stCache, Math.max(1, cacheLength));
+        int minCacheLen = Math.max(1, cacheLength);
+        if (minCacheLen < stCache.length) {
+            stCache = Arrays.copyOf(stCache, minCacheLen);
         }
     }
 
     /**
-     * Get the size of rows.
-     * @return the size of rows
+     * Gets the number of rows tracked by this index.
+     * @return the number of rows
      */
     public int rowSize() {
         return length;
     }
 
     /**
-     * Get the row length.
-     * @param row the specified row
-     * @return the row length
+     * Gets the byte length of the specified row, or {@code 0} if {@code row >= rowSize()}.
+     * @param row the specified zero-based row index
+     * @return the byte length of the row
      */
     public int rowLength(int row) {
-        return (row >= length) ? 0 : rowLengths[row];
+        if (row >= length) {
+            return 0;
+        }
+        return (rowLengths != null) ? rowLengths[row] : (sRowLengths[row] & 0xFFFF);
     }
 
     /**
-     * Get the serial position.
+     * Gets the cumulative byte offset for the specified row and column position.
      * Length of BOM is excluded.
-     * @param row the specified row
-     * @param col the specified position in a row
-     * @return the serial position
+     * @param row the specified zero-based row index
+     * @param col the specified byte offset within the row
+     * @return the cumulative byte offset
      */
     public long offset(int row, int col) {
-        return get(row) + Math.min(rowLengths[row], col);
+        int len = (rowLengths != null) ? rowLengths[row] : (sRowLengths[row] & 0xFFFF);
+        return get(row) + Math.min(len, col);
     }
 
     /**
-     * Get the row floor offset position.
-     * @param offset the base offset
+     * Gets the starting byte offset of the row containing the specified offset
+     * (the greatest row start offset less than or equal to {@code offset}).
+     * @param offset the base byte offset
      * @return the row floor offset position
      */
     public long rowFloorOffset(long offset) {
         int result = Arrays.binarySearch(stCache, 0, cacheLength, offset);
         if (result >= 0) {
             return stCache[result];
-        } else {
-            int point = Math.max(~result - 1, 0);
-            long st = stCache[point];
-            for (int i = point * cacheInterval; i < length; i++) {
+        }
+        int point = Math.max(~result - 1, 0);
+        long st = stCache[point];
+        int start = point * cacheInterval;
+        if (rowLengths != null) {
+            final int[] lens = rowLengths;
+            for (int i = start; i < length; i++) {
                 cacheStIfNeeded(i, st);
-                long nextSt = st + rowLengths[i];
+                long nextSt = st + lens[i];
                 if (i + 1 < length) {
                     cacheStIfNeeded(i + 1, nextSt);
                 }
                 if (nextSt > offset) return st;
                 st = nextSt;
             }
-            return st;
+        } else {
+            final short[] lens = sRowLengths;
+            for (int i = start; i < length; i++) {
+                cacheStIfNeeded(i, st);
+                long nextSt = st + (lens[i] & 0xFFFF);
+                if (i + 1 < length) {
+                    cacheStIfNeeded(i + 1, nextSt);
+                }
+                if (nextSt > offset) return st;
+                st = nextSt;
+            }
         }
+        return st;
     }
 
     /**
-     * Get the row ceil offset position.
-     * @param offset the base offset
-     * @return the row floor offset position
+     * Gets the row ceiling byte offset for the specified offset
+     * (the smallest row boundary offset greater than or equal to {@code offset}).
+     * @param offset the base byte offset
+     * @return the row ceil offset position
      */
     public long rowCeilOffset(long offset) {
         if (offset <= 0) return 0;
         int result = Arrays.binarySearch(stCache, 0, cacheLength, offset);
         if (result >= 0) {
             return stCache[result];
-        } else {
-            int point = Math.max(~result - 1, 0);
-            long st = stCache[point];
-            for (int i = point * cacheInterval; i < length; i++) {
+        }
+        int point = Math.max(~result - 1, 0);
+        long st = stCache[point];
+        int start = point * cacheInterval;
+        if (rowLengths != null) {
+            final int[] lens = rowLengths;
+            for (int i = start; i < length; i++) {
                 cacheStIfNeeded(i, st);
-                st += rowLengths[i];
+                st += lens[i];
                 if (i + 1 < length) {
                     cacheStIfNeeded(i + 1, st);
                 }
                 if (st >= offset) return st;
             }
-            return st;
+        } else {
+            final short[] lens = sRowLengths;
+            for (int i = start; i < length; i++) {
+                cacheStIfNeeded(i, st);
+                st += lens[i] & 0xFFFF;
+                if (i + 1 < length) {
+                    cacheStIfNeeded(i + 1, st);
+                }
+                if (st >= offset) return st;
+            }
         }
+        return st;
     }
 
     /**
@@ -396,27 +587,38 @@ public class RowIndex {
     }
 
     /**
-     * Get the row-col position.
-     * @param offset the offset position
-     * @return the row-col position
+     * Converts a cumulative byte offset into a {@code [row, col]} position.
+     * @param offset the cumulative byte offset
+     * @return a two-element array {@code {row, col}}
      */
     public int[] pos(long offset) {
         int result = Arrays.binarySearch(stCache, 0, cacheLength, offset);
         if (result >= 0) {
             return new int[] { result * cacheInterval, 0 };
-        } else {
-            int point = Math.max(~result - 1, 0);
-            long st = stCache[point];
-            for (int i = point * cacheInterval; i < length; i++) {
-                int len = rowLengths[i];
+        }
+        int point = Math.max(~result - 1, 0);
+        long st = stCache[point];
+        int start = point * cacheInterval;
+        if (rowLengths != null) {
+            final int[] lens = rowLengths;
+            for (int i = start; i < length; i++) {
+                int len = lens[i];
                 if (st + len > offset) {
-                    int col = (int) (offset - st);
-                    return new int[] { i, col };
-                } else {
-                    st += len;
+                    return new int[] { i, (int) (offset - st) };
                 }
+                st += len;
             }
-            return new int[] { length - 1, rowLengths[length - 1] };
+            return new int[] { length - 1, lens[length - 1] };
+        } else {
+            final short[] lens = sRowLengths;
+            for (int i = start; i < length; i++) {
+                int len = lens[i] & 0xFFFF;
+                if (st + len > offset) {
+                    return new int[] { i, (int) (offset - st) };
+                }
+                st += len;
+            }
+            return new int[] { length - 1, lens[length - 1] & 0xFFFF };
         }
     }
 
@@ -439,6 +641,13 @@ public class RowIndex {
         return new int[][] { intArray.get(), crlf };
     }
 
+    /**
+     * Scans the given byte array according to {@link #byteUnits}, appending each line's
+     * byte length into {@code intArray} and counting CR and LF characters.
+     * @param bytes the byte array to scan
+     * @param intArray the accumulator receiving line byte lengths
+     * @return a two-element array {@code {crCount, lfCount}}
+     */
     int[] traversRow(byte[] bytes, IntArray intArray) {
 
         int crCount = 0, lfCount = 0, n = 0;
@@ -507,20 +716,66 @@ public class RowIndex {
     }
 
     /**
-     * Grow this lineLengths array.
-     * @param minCapacity the growth capacity
-     * @return the grown int array
+     * Checks whether the given row byte length overflows the unsigned 16-bit {@code short} range.
+     * @param value the row byte length to check
+     * @return {@code true} if {@code value < 0} or {@code value > MAX_SHORT_LENGTH}
      */
-    private int[] grow(int minCapacity) {
-        int oldCapacity = rowLengths.length;
-        if (oldCapacity > 0) {
-            int newCapacity = Math.min(
-                Math.max(minCapacity, oldCapacity + (oldCapacity >> 1)),
-                Integer.MAX_VALUE - 8);
-            return rowLengths = Arrays.copyOf(rowLengths, newCapacity);
-        } else {
-            return rowLengths = new int[Math.max(100, minCapacity)];
+    private static boolean isOverflow(int value) {
+        return (value & ~MAX_SHORT_LENGTH) != 0;
+    }
+
+    /**
+     * Promotes row-length storage from unsigned {@code short[]} ({@link #sRowLengths})
+     * to 32-bit {@code int[]} ({@link #rowLengths}), preserving existing unsigned values
+     * and releasing {@link #sRowLengths}.
+     * @param minCapacity the minimum required capacity of the new {@code int[]} array
+     */
+    private void promoteToInt(int minCapacity) {
+        int oldCapacity = sRowLengths.length;
+        int newCapacity = (minCapacity <= oldCapacity)
+            ? oldCapacity
+            : calcNewCapacity(oldCapacity, minCapacity, 100);
+        int[] grown = new int[newCapacity];
+        for (int i = 0; i < length; i++) {
+            grown[i] = sRowLengths[i] & 0xFFFF;
         }
+        rowLengths = grown;
+        sRowLengths = null;
+    }
+
+    /**
+     * Grows {@link #sRowLengths} to at least {@code minCapacity}.
+     * @param minCapacity the minimum required capacity
+     */
+    private void growShort(int minCapacity) {
+        sRowLengths = Arrays.copyOf(
+            sRowLengths, calcNewCapacity(sRowLengths.length, minCapacity, 100));
+    }
+
+    /**
+     * Grows {@link #rowLengths} to at least {@code minCapacity}.
+     * @param minCapacity the minimum required capacity
+     */
+    private void growInt(int minCapacity) {
+        rowLengths = Arrays.copyOf(
+            rowLengths, calcNewCapacity(rowLengths.length, minCapacity, 100));
+    }
+
+    /**
+     * Calculates a grown array capacity using a 1.5x growth factor.
+     * @param oldCapacity the current array capacity
+     * @param minCapacity the minimum required capacity
+     * @param defaultCapacity the fallback capacity if {@code oldCapacity == 0}
+     * @return the new array capacity
+     */
+    private static int calcNewCapacity(int oldCapacity, int minCapacity, int defaultCapacity) {
+        if (oldCapacity > 0) {
+            return Math.clamp(
+                (long) oldCapacity + (oldCapacity >> 1),
+                minCapacity,
+                Integer.MAX_VALUE - 8);
+        }
+        return Math.max(defaultCapacity, minCapacity);
     }
 
     /**
@@ -531,8 +786,9 @@ public class RowIndex {
     private long[] growCache(int minCapacity) {
         int oldCapacity = stCache.length;
         if (oldCapacity > 0) {
-            int newCapacity = Math.min(
-                Math.max(minCapacity, oldCapacity + (oldCapacity >> 2)),
+            int newCapacity = Math.clamp(
+                (long) oldCapacity + (oldCapacity >> 2),
+                minCapacity,
                 Integer.MAX_VALUE - 8);
             return stCache = Arrays.copyOf(stCache, newCapacity);
         } else {
@@ -541,19 +797,34 @@ public class RowIndex {
     }
 
     /**
-     * Gets the row lengths array.
-     * @return the row lengths array
+     * Gets a copy of the row lengths as an {@code int[]} array.
+     * @return a copy of the active row lengths
      */
     int[] rowLengths() {
-        return Arrays.copyOf(rowLengths, length);
+        if (rowLengths != null) {
+            return Arrays.copyOf(rowLengths, length);
+        }
+        int[] result = new int[length];
+        for (int i = 0; i < length; i++) {
+            result[i] = sRowLengths[i] & 0xFFFF;
+        }
+        return result;
     }
 
     /**
-     * Gets the subtotal cache array.
-     * @return the subtotal cache array
+     * Gets a copy of the subtotal cache array.
+     * @return a copy of the active subtotal cache entries
      */
     long[] stCache() {
         return Arrays.copyOf(stCache, cacheLength);
+    }
+
+    /**
+     * Returns whether row lengths are currently stored in the compact unsigned {@code short[]} array.
+     * @return {@code true} if compact {@code short[]} storage is in use, {@code false} if promoted to {@code int[]}
+     */
+    boolean isCompact() {
+        return rowLengths == null;
     }
 
 }

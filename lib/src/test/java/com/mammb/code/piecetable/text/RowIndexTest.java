@@ -18,9 +18,12 @@ package com.mammb.code.piecetable.text;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The test of {@link RowIndex}.
@@ -69,10 +72,10 @@ class RowIndexTest {
     void get() {
         var index = RowIndex.of(5, 0, null);
         index.add("ab\n\ncde\nf\ng\nhi\njkl\nmn".getBytes());
-        assertEquals(0, index.get(0));  // |a|b|$|    3    3
-        assertEquals(3, index.get(1));  // |$|        1    4
-        assertEquals(4, index.get(2));  // |c|d|e|$|  4    8
-        assertEquals(8, index.get(3));  // |f|$|      2   10
+        assertEquals(0, index.get(0));   // |a|b|$|    3    3
+        assertEquals(3, index.get(1));   // |$|        1    4
+        assertEquals(4, index.get(2));   // |c|d|e|$|  4    8
+        assertEquals(8, index.get(3));   // |f|$|      2   10
         assertEquals(10, index.get(4));  // |g|$|      2   12
         assertEquals(12, index.get(5));  // |h|i|$|    3   15
         assertEquals(15, index.get(6));  // |j|k|l|$|  4   19
@@ -581,6 +584,205 @@ class RowIndexTest {
         var ret = index.traversRow(bytes, intArray);
         assertArrayEquals(new int[] {2, 2}, ret);
         assertArrayEquals(new int[] {16, 16, 0}, intArray.get());
+    }
+
+    @Test
+    void unsignedShortRangeStaysCompact() {
+        var index = RowIndex.of(3, 0, null);
+        // 32767, 32768 (signed short MSB set), 50000, 65535 (0xFFFF), 10
+        index.add(new int[] { 32767, 32768, 50000, 65535, 10 });
+
+        assertTrue(index.isCompact());
+        assertEquals(5, index.rowSize());
+        assertArrayEquals(new int[] { 32767, 32768, 50000, 65535, 10 }, index.rowLengths());
+        assertEquals(32767, index.rowLength(0));
+        assertEquals(32768, index.rowLength(1));
+        assertEquals(50000, index.rowLength(2));
+        assertEquals(65535, index.rowLength(3));
+        assertEquals(10, index.rowLength(4));
+        assertEquals(0, index.rowLength(5));
+
+        long r0 = 0L;
+        long r1 = 32767L;
+        long r2 = r1 + 32768L;
+        long r3 = r2 + 50000L;
+        long r4 = r3 + 65535L;
+        long eof = r4 + 10L;
+
+        assertEquals(r0, index.get(0));
+        assertEquals(r1, index.get(1));
+        assertEquals(r2, index.get(2));
+        assertEquals(r3, index.get(3));
+        assertEquals(r4, index.get(4));
+        assertEquals(eof, index.get(5));
+        assertArrayEquals(new long[] { 0L, r3 }, index.stCache());
+
+        assertEquals(r3 + 40000L, index.offset(3, 40000));
+        assertEquals(r4, index.offset(3, 70000));
+
+        assertEquals(r3, index.rowFloorOffset(r3 + 40000L));
+        assertEquals(r4, index.rowCeilOffset(r3 + 40000L));
+        assertArrayEquals(new int[] { 3, 40000 }, index.pos(r3 + 40000L));
+        assertArrayEquals(new int[] { 4, 10 }, index.pos(eof));
+
+        index.buildStCache();
+        assertArrayEquals(new long[] { 0L, r3 }, index.stCache());
+        assertEquals(r4, index.get(4));
+
+        index.trimToSize();
+        assertTrue(index.isCompact());
+        assertArrayEquals(new int[] { 32767, 32768, 50000, 65535, 10 }, index.rowLengths());
+    }
+
+    @Test
+    void addIncrementalPromotesOnOverflow() {
+        var index = RowIndex.of(2, 0, null);
+        index.add(new int[] { 40000 });
+        assertTrue(index.isCompact());
+
+        // 40000 + 25535 = 65535 (max unsigned short, still compact)
+        index.add(new int[] { 25535 });
+        assertTrue(index.isCompact());
+        assertEquals(65535, index.rowLength(0));
+
+        // Adding 1 more byte overflows 0xFFFF -> promotes to int[]
+        index.add(new int[] { 1, 32768, 70000 });
+        assertFalse(index.isCompact());
+        assertArrayEquals(new int[] { 65536, 32768, 70000 }, index.rowLengths());
+
+        // Subsequent add in int[] mode
+        index.add(new int[] { 1000, 80000 });
+        assertFalse(index.isCompact());
+        assertArrayEquals(new int[] { 65536, 32768, 71000, 80000 }, index.rowLengths());
+
+        index.buildStCache();
+        assertArrayEquals(new long[] { 0L, 65536L + 32768L }, index.stCache());
+        assertEquals(65536L + 32768L + 71000L, index.get(3));
+        assertArrayEquals(new int[] { 2, 50000 }, index.pos(65536L + 32768L + 50000L));
+
+        index.trimToSize();
+        assertArrayEquals(new int[] { 65536, 32768, 71000, 80000 }, index.rowLengths());
+    }
+
+    @Test
+    void addMiddleElementPromotesOnOverflow() {
+        var index = RowIndex.of(10, 2, null);
+        index.add(new int[] { 50000, 65535, 65536, 123 });
+
+        assertFalse(index.isCompact());
+        assertArrayEquals(new int[] { 50000, 65535, 65536, 123 }, index.rowLengths());
+    }
+
+    @Test
+    void addBytesLongLinePromotesToInt() {
+        var index = RowIndex.of();
+        byte[] chunk1 = new byte[40000];
+        Arrays.fill(chunk1, (byte) 'a');
+        index.add(chunk1);
+        assertTrue(index.isCompact());
+        assertEquals(40000, index.rowLength(0));
+
+        byte[] chunk2 = new byte[30000];
+        Arrays.fill(chunk2, (byte) 'b');
+        index.add(chunk2);
+        assertFalse(index.isCompact());
+        assertEquals(70000, index.rowLength(0));
+    }
+
+    @Test
+    void insertSingleAndMultiRowCompactAndOverflow() {
+        var index = RowIndex.of(5, 0, null);
+        index.add(new int[] { 40000, 50000 });
+        assertTrue(index.isCompact());
+
+        // Single-row insert staying within 0xFFFF
+        byte[] part = new byte[25535];
+        Arrays.fill(part, (byte) 'x');
+        index.insert(0, 100, part);
+        assertTrue(index.isCompact());
+        assertEquals(65535, index.rowLength(0));
+
+        // Multi-row insert staying within 0xFFFF (split row 1 at col 30000)
+        index.insert(1, 30000, "abc\ndef".getBytes(StandardCharsets.UTF_8));
+        assertTrue(index.isCompact());
+        assertArrayEquals(new int[] { 65535, 30004, 20003 }, index.rowLengths());
+
+        // Single-row insert overflowing 0xFFFF -> promotes to int[]
+        index.insert(0, 0, "!".getBytes(StandardCharsets.UTF_8));
+        assertFalse(index.isCompact());
+        assertArrayEquals(new int[] { 65536, 30004, 20003 }, index.rowLengths());
+
+        // Multi-row insert in int[] mode
+        index.insert(0, 65536, "\nzz".getBytes(StandardCharsets.UTF_8));
+        assertArrayEquals(new int[] { 65537, 2, 30004, 20003 }, index.rowLengths());
+    }
+
+    @Test
+    void insertMultiRowPromotesOnHeadTailOrMiddleOverflow() {
+        // Head overflow
+        var headIdx = RowIndex.of();
+        headIdx.add(new int[] { 40000 });
+        byte[] headPayload = new byte[30001];
+        Arrays.fill(headPayload, (byte) 'a');
+        headPayload[30000] = '\n';
+        headIdx.insert(0, 39000, headPayload);
+        assertFalse(headIdx.isCompact());
+        assertArrayEquals(new int[] { 39000 + 30001, 1000 }, headIdx.rowLengths());
+
+        // Tail overflow
+        var tailIdx = RowIndex.of();
+        tailIdx.add(new int[] { 40000 });
+        byte[] tailPayload = new byte[30001];
+        Arrays.fill(tailPayload, (byte) 'a');
+        tailPayload[0] = '\n';
+        tailIdx.insert(0, 1000, tailPayload);
+        assertFalse(tailIdx.isCompact());
+        assertArrayEquals(new int[] { 1001, 39000 + 30000 }, tailIdx.rowLengths());
+
+        // Middle row overflow
+        var midIdx = RowIndex.of();
+        midIdx.add(new int[] { 100, 200 });
+        byte[] midPayload = new byte[70002];
+        Arrays.fill(midPayload, (byte) 'a');
+        midPayload[0] = '\n';
+        midPayload[70001] = '\n';
+        midIdx.insert(0, 10, midPayload);
+        assertFalse(midIdx.isCompact());
+        assertArrayEquals(new int[] { 11, 70001, 90, 200 }, midIdx.rowLengths());
+    }
+
+    @Test
+    void deleteCompactAndMergeOverflow() {
+        var index = RowIndex.of(5, 0, null);
+        index.add(new int[] { 40000, 40000, 35000 });
+        assertTrue(index.isCompact());
+
+        // Delete within single row stays compact
+        index.delete(2, 1000, 5000);
+        assertTrue(index.isCompact());
+        assertArrayEquals(new int[] { 40000, 40000, 30000 }, index.rowLengths());
+
+        // Delete across row 0->1 merging 39999 + 30000 = 69999 > 0xFFFF -> promotes to int[]
+        index.delete(0, 39999, 10001);
+        assertFalse(index.isCompact());
+        assertArrayEquals(new int[] { 69999, 30000 }, index.rowLengths());
+
+        // Delete within single row in int[] mode
+        index.delete(0, 10000, 9999);
+        assertArrayEquals(new int[] { 60000, 30000 }, index.rowLengths());
+
+        // Multi-row delete in int[] mode
+        index.delete(0, 50000, 15000);
+        assertArrayEquals(new int[] { 75000 }, index.rowLengths());
+    }
+
+    @Test
+    void deleteMergeWithinUnsignedShortStaysCompact() {
+        var index = RowIndex.of(5, 0, null);
+        index.add(new int[] { 40000, 40000, 100 });
+        index.delete(0, 30000, 20000);
+        assertTrue(index.isCompact());
+        assertArrayEquals(new int[] { 60000, 100 }, index.rowLengths());
     }
 
 }
