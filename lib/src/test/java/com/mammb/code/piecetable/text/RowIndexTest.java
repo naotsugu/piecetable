@@ -840,4 +840,50 @@ class RowIndexTest {
         assertArrayEquals(new int[] { 1, 1 }, leRet[1]);
     }
 
+    @Test
+    void getCachesExactBoundaryAndExtendsFromLastCache() {
+        var index = RowIndex.of(3, 0, null);
+        // rows: 0:2, 1:3, 2:4 (sum=9) | 3:5, 4:6, 5:3 (sum=23) | 6:4, 7:2, 8:5 (sum=34) | 9:1 (eof=35)
+        index.add(new int[] { 2, 3, 4, 5, 6, 3, 4, 2, 5, 1 });
+        assertArrayEquals(new long[] { 0L }, index.stCache());
+
+        // Exact cache boundary row (3 % 3 == 0) caches row 3 itself
+        assertEquals(9L, index.get(3));
+        assertArrayEquals(new long[] { 0L, 9L }, index.stCache());
+
+        // Fast path within cached range does not alter cache
+        assertEquals(14L, index.get(4));
+        assertArrayEquals(new long[] { 0L, 9L }, index.stCache());
+
+        // Beyond current cacheLength extends from stCache[1] (row 3) and caches row 6 and row 9
+        assertEquals(34L, index.get(9));
+        assertArrayEquals(new long[] { 0L, 9L, 23L, 34L }, index.stCache());
+
+        // Same behavior after promotion to int[] mode
+        index.add(new int[] { 70000, 10, 20 });
+        assertFalse(index.isCompact());
+        // Now rows = 12 (0..11). Row 9 has length 70001, row 10 has 10, row 11 has 20; eof at row 12
+        long eof = 34L + 70001L + 10L + 20L;
+        assertEquals(eof, index.get(12));
+        assertArrayEquals(new long[] { 0L, 9L, 23L, 34L }, index.stCache());
+        assertArrayEquals(new int[] { 11, 20 }, index.pos(eof));
+
+        // Add one more row so row 12 becomes real (row 12 % 3 == 0), then get(12) caches stCache[4]
+        index.add(new int[] { 0, 5 });
+        assertEquals(eof, index.get(12));
+        assertArrayEquals(new long[] { 0L, 9L, 23L, 34L, eof }, index.stCache());
+    }
+
+    @Test
+    void getDoesNotCacheVirtualEofRowOnBoundary() {
+        var index = RowIndex.of(3, 0, null);
+        // 6 rows (0..5): total = 2+3+4+5+6+3 = 23
+        index.add(new int[] { 2, 3, 4, 5, 6, 3 });
+        assertEquals(23L, index.get(6));
+        assertEquals(23L, index.get(10));
+        // Row 6 == length, so only indices 0 (row 0) and 1 (row 3) may be cached
+        assertArrayEquals(new long[] { 0L, 9L }, index.stCache());
+        assertArrayEquals(new int[] { 5, 3 }, index.pos(23L));
+    }
+
 }
